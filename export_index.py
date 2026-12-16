@@ -8,6 +8,11 @@ folder and splits pages into sections, ``BM25Index`` computes document frequenci
 average length, and ``tokenize`` is the server's tokenizer. The Worker only has to
 tokenize queries, using the same rules as ``finix_mcp.search.tokenize``.
 
+Sections with no public URL (unpublished ``_`` pages, OpenAPI operations) are left out:
+a section the Worker can't cite shouldn't be retrievable. ``stats`` still describes
+every section the server indexes, so ``stats.n_docs`` is larger than the number of
+exported sections, and each exported section scores exactly as it does in the server.
+
 To score a section the same way the server does, the Worker computes:
 
     tf[t]   = count(t in tokens) + stats.title_weight * count(t in title_tokens)
@@ -34,11 +39,15 @@ PUBLIC_SITE = "https://docs.finix.com"
 FENCE_RE = re.compile(r"^```[ \t]*([^\s`]*)[^\n]*\n(.*?)^```[ \t]*$", re.S | re.M)
 
 
-def public_url(page: Page, anchor: str) -> str | None:
-    """docs.finix.com URL for a page, or None when it can't be derived from the repo.
+def public_urls(page: Page, anchor: str) -> tuple[str, str] | None:
+    """``(url, md_url)`` on docs.finix.com for a section, or None when it can't be derived.
 
-    No page in the repo sets a ``slug`` in front matter, so the URL comes from the file
-    path. It is None for:
+    ``url`` is the HTML page and ``md_url`` is the Markdown copy the site serves at the
+    same path plus ``.md`` (the form docs.finix.com's llms.txt lists). Neither has a
+    trailing slash, since the site redirects ``/page/`` to ``/page``. Both keep the anchor.
+
+    No page in the repo sets a ``slug`` in front matter, so the path comes from the file
+    path. Returns None for:
       * OpenAPI operations: there is no per-operation page in the repo to point at.
       * files or folders whose name starts with ``_``: Redocly doesn't publish them.
     """
@@ -52,8 +61,12 @@ def public_url(page: Page, anchor: str) -> str | None:
     parts = list(rel.with_suffix("").parts)
     if parts and parts[-1] == "index":
         parts = parts[:-1]
-    url = f"{PUBLIC_SITE}/" + "/".join(parts) + "/"
-    return f"{url}#{anchor}" if anchor else url
+    path = "/".join(parts)
+    url = f"{PUBLIC_SITE}/{path}" if path else f"{PUBLIC_SITE}/"
+    md_url = f"{PUBLIC_SITE}/{path or 'index'}.md"
+    if anchor:
+        url, md_url = f"{url}#{anchor}", f"{md_url}#{anchor}"
+    return url, md_url
 
 
 def extract_examples(text: str) -> list[dict]:
@@ -98,13 +111,20 @@ def main(argv: list[str] | None = None) -> int:
 
     used: Counter = Counter()
     sections = []
+    dropped = []
     for ch in index.chunks:
+        # IDs are assigned before filtering so they don't shift if a page becomes citable.
+        sid = section_id(ch, used)
+        urls = public_urls(ch.page, ch.anchor)
+        if urls is None:
+            dropped.append(ch)
         sections.append({
-            "id": section_id(ch, used),
+            "id": sid,
             "page": ch.page.path,
             "title": ch.page.title,
             "heading": ch.heading,
-            "url": public_url(ch.page, ch.anchor),
+            "url": urls and urls[0],
+            "md_url": urls and urls[1],
             "text": ch.text,
             "examples": extract_examples(ch.text),
             "tokens": tokenize(ch.text),
@@ -114,7 +134,10 @@ def main(argv: list[str] | None = None) -> int:
             "legacy": ch.page.legacy,
         })
 
+    # Parity is checked on every section the server indexes, before sections without a URL
+    # are dropped, so the exported stats stay the server's and scores match it exactly.
     check_parity(sections, bm25)
+    sections = [s for s in sections if s["url"] is not None]
 
     payload = {
         "stats": {
@@ -133,16 +156,15 @@ def main(argv: list[str] | None = None) -> int:
     out.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
     n_examples = sum(len(s["examples"]) for s in sections)
-    n_null = sum(1 for s in sections if s["url"] is None)
-    null_pages = sorted({s["page"] for s in sections if s["url"] is None})
+    dropped_pages = sorted({ch.page.path for ch in dropped})
     size = out.stat().st_size
     print(f"Wrote {out} from {index.root}")
     print(f"  pages:            {len(index.pages)}")
-    print(f"  sections:         {len(sections)}")
+    print(f"  sections:         {len(sections)} exported of {bm25.n} indexed")
     print(f"  examples:         {n_examples}")
     print(f"  file size:        {size:,} bytes ({size / 1024 / 1024:.2f} MB)")
-    print(f"  url: null:        {n_null} sections across {len(null_pages)} pages")
-    for p in null_pages:
+    print(f"  dropped (no URL): {len(dropped)} sections across {len(dropped_pages)} pages")
+    for p in dropped_pages:
         print(f"    - {p}")
     return 0
 
